@@ -221,15 +221,18 @@ class SummaryWriter:
         if literature.get("summary"):
             return literature
 
-        lit_path = os.path.join(
-            self.output_dir, f"task{task_id}", f"task{task_id}", "literature_summary.json"
-        )
-        if os.path.exists(lit_path):
-            try:
-                with open(lit_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
+        # 兼容两种目录布局：新版 task{N}/，旧版 task{N}/task{N}/（双重嵌套）
+        candidates = [
+            os.path.join(self.output_dir, f"task{task_id}", "literature_summary.json"),
+            os.path.join(self.output_dir, f"task{task_id}", f"task{task_id}", "literature_summary.json"),
+        ]
+        for lit_path in candidates:
+            if os.path.exists(lit_path):
+                try:
+                    with open(lit_path, "r", encoding="utf-8") as f:
+                        return json.load(f)
+                except Exception:
+                    continue
         return literature
 
     # ------------------------------------------------------------------

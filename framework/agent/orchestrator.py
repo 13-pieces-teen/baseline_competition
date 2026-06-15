@@ -890,19 +890,29 @@ class ResearchOrchestrator:
         return 10  # 默认值
 
     def _get_task_metric_key(self, task_id: int, metrics: Dict[str, Any]) -> str:
-        """获取指定任务的主要指标键名"""
+        """
+        获取指定任务的主要指标键名。
+
+        指标口径与 ExperimentPhase 的「冠军提升」及 summary 报告保持一致：
+        按优先级在实际存在的指标键中选取，避免最优判定、早停、提交三者口径不一。
+        """
         task_config = self._get_task_config(task_id)
-        if task_config:
-            task_type = getattr(task_config, 'task_type', 'classification')
-            if task_type == 'classification':
-                if metrics and 'val_acc' in metrics:
-                    return 'val_acc'
-                return 'acc'
-            elif task_type == 'recommendation':
-                if metrics and 'val_mrr' in metrics:
-                    return 'val_mrr'
-                return 'mrr'
-        return 'acc'
+        task_type = getattr(task_config, 'task_type', 'classification') if task_config else 'classification'
+
+        # 各任务类型的候选键优先级（越大越好）
+        if task_type == 'recommendation':
+            candidates = ['val_ndcg', 'val_mrr', 'val_hit', 'ndcg', 'mrr']
+            default_key = 'val_ndcg'
+        else:
+            candidates = ['val_acc', 'acc']
+            default_key = 'val_acc'
+
+        if metrics:
+            for key in candidates:
+                value = metrics.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    return key
+        return default_key
 
     def _should_run_phase(self, phase_name: str) -> bool:
         """
@@ -927,57 +937,45 @@ class ResearchOrchestrator:
         }
         return enable_map.get(phase_name, True)
 
+    @staticmethod
+    def _safe_metric(metrics: Dict[str, Any], key: str) -> float:
+        """安全取出数值型指标；缺失或非数值（如空列表）一律视为 0.0。"""
+        value = metrics.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return 0.0
+
     def _update_best_result(self, task_id: int, exp_result: Dict[str, Any]):
         """
-        更新任务的最佳结果。
+        更新任务的最佳结果（仅维护内存中的最优记录，用于决策与早停）。
 
-        每当发现全局新最优时，立即将当前的 best_model.pt 和 A{N}.csv
-        备份到不会被后续轮次覆盖的路径（best_ever_model.pt /
-        A{N}_best.csv），并让 _best_results 指向这些快照。
-        这样无论后续迭代把 best_model.pt 改得多差，最优推理结果都能保全。
+        最优模型/CSV 的持久化由 ExperimentPhase 的「冠军提升」机制负责
+        （champion_model.pt / champion.json / 规范的 A{N}.csv 始终指向全局最优），
+        此处不再重复快照，避免两套机制口径不一致。
         """
         current_metrics = exp_result.get("metrics", {})
         metric_key = self._get_task_metric_key(task_id, current_metrics)
-        current_value = current_metrics.get(metric_key, 0.0)
+        current_value = self._safe_metric(current_metrics, metric_key)
 
         best = self._best_results.get(task_id, {})
-        best_metrics = best.get("metrics", {})
-        best_value = best_metrics.get(metric_key, 0.0)
+        best_value = self._safe_metric(best.get("metrics", {}), metric_key)
 
         if current_value > best_value:
             iteration = self._iteration_counters.get(task_id, 0)
-
-            # —— 快照最优模型权重 ——
-            task_output_dir = os.path.join(self.output_dir, f"task{task_id}")
-            src_model = os.path.join(task_output_dir, "best_model.pt")
-            dst_model = os.path.join(task_output_dir, "best_ever_model.pt")
-            if os.path.exists(src_model):
-                try:
-                    shutil.copy2(src_model, dst_model)
-                except OSError:
-                    pass  # 复制失败不影响主流程
-
-            # —— 快照最优推理 CSV ——
-            snapped_output_files = []
-            for fpath in exp_result.get("output_files", []):
-                if fpath.endswith(".csv") and os.path.exists(fpath):
-                    snap = fpath.replace(".csv", "_best.csv")
-                    try:
-                        shutil.copy2(fpath, snap)
-                        snapped_output_files.append(snap)
-                    except OSError:
-                        snapped_output_files.append(fpath)
-                else:
-                    snapped_output_files.append(fpath)
+            # 优先采用冠军提交文件（规范 A{N}.csv，由 ExperimentPhase 维护为全局最优）
+            champion = exp_result.get("champion") or {}
+            submission = champion.get("submission_csv")
+            if submission and os.path.exists(submission):
+                output_files = [submission]
+            else:
+                output_files = exp_result.get("output_files", [])
 
             self._best_results[task_id] = {
                 "iteration": iteration,
                 "metrics": current_metrics.copy(),
-                "output_files": snapped_output_files if snapped_output_files
-                                else exp_result.get("output_files", [])
+                "output_files": output_files,
             }
-            print(f"  >>> 任务{task_id}新的最佳结果: {metric_key}={current_value:.4f}"
-                  f"  (已快照 → best_ever_model.pt / *_best.csv)")
+            print(f"  >>> 任务{task_id}新的最佳结果: {metric_key}={current_value:.4f} (第{iteration}轮)")
 
     def _log_stop_reason(self, reason: str):
         """打印停止原因"""

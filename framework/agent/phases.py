@@ -67,6 +67,20 @@ class BasePhase(ABC):
         """返回阶段名称标识"""
         pass
 
+    def _task_dir(self) -> str:
+        """
+        返回当前任务的规范输出目录。
+
+        编排器会把 task_config.output_dir 设为任务专属目录（如 output/task1），
+        但历史代码又在其后再拼接一次 task{N}，导致 output/task1/task1/ 双重嵌套。
+        此处统一判定：若 output_dir 末段已是 task{N}，则不再重复拼接。
+        """
+        task_id = getattr(self.task_config, 'task_id', 0)
+        base = getattr(self.task_config, 'output_dir', './output')
+        if os.path.basename(os.path.normpath(base)) == f"task{task_id}":
+            return base
+        return os.path.join(base, f"task{task_id}")
+
     def _save_phase_output(self, output: Dict[str, Any], filename: str):
         """
         将阶段输出保存到任务目录
@@ -75,11 +89,7 @@ class BasePhase(ABC):
             output: 阶段输出字典
             filename: 输出文件名
         """
-        task_id = getattr(self.task_config, 'task_id', 0)
-        output_dir = os.path.join(
-            getattr(self.task_config, 'output_dir', './output'),
-            f"task{task_id}"
-        )
+        output_dir = self._task_dir()
         os.makedirs(output_dir, exist_ok=True)
 
         filepath = os.path.join(output_dir, filename)
@@ -1219,7 +1229,7 @@ class DesignPhase(BasePhase):
             config_updates.update(proposed_hp)
 
         if config_updates:
-            config_path = os.path.join(output_dir, f"task{task_id}", "config_update.json")
+            config_path = os.path.join(self._task_dir(), "config_update.json")
             os.makedirs(os.path.dirname(config_path), exist_ok=True)
             with open(config_path, 'w', encoding='utf-8') as f:
                 json.dump(config_updates, f, ensure_ascii=False, indent=2)
@@ -1228,7 +1238,7 @@ class DesignPhase(BasePhase):
         else:
             # 没有任何有效超参更新：清理可能残留的旧 config_update.json，
             # 否则上一轮的配置会被错误地复用，造成“看似改了其实没改”。
-            stale = os.path.join(output_dir, f"task{task_id}", "config_update.json")
+            stale = os.path.join(self._task_dir(), "config_update.json")
             if os.path.exists(stale):
                 try:
                     os.remove(stale)
@@ -1617,6 +1627,7 @@ class ExperimentPhase(BasePhase):
         # 翻译成 train.py 参数名后再合并；design_update 优先级高于 TaskConfig 默认值
         merged_config = {**task_params, **self._translate_to_train_args(design_update)}
         config_update = merged_config if merged_config else None
+        result["config"] = config_update or {}
 
         # 3. 执行实验
         try:
@@ -1649,13 +1660,17 @@ class ExperimentPhase(BasePhase):
                         self._log(f"已将生效超参写回基线配置: {', '.join(applied)}")
                 checkpoint_path = os.path.join(output_dir, "best_model.pt")
                 if os.path.exists(checkpoint_path):
-                    output_csv = os.path.join(output_dir, f"A{task_id}.csv")
+                    # 推理输出到逐轮独立文件，避免被后续轮次覆盖；
+                    # 冠军（全局最优）再单独提升为规范提交文件 A{N}.csv。
+                    pred_dir = os.path.join(output_dir, "predictions")
+                    os.makedirs(pred_dir, exist_ok=True)
+                    iter_csv = os.path.join(pred_dir, f"A{task_id}_iter{iteration}.csv")
                     infer_cmd = [
                         sys.executable, os.path.join(code_dir, "infer.py"),
                         "--task", f"task{task_id}",
                         "--data_path", data_path,
                         "--checkpoint", checkpoint_path,
-                        "--output_path", output_csv
+                        "--output_path", iter_csv
                     ]
                     self._log(f"执行推理: {' '.join(infer_cmd)}")
                     try:
@@ -1663,13 +1678,41 @@ class ExperimentPhase(BasePhase):
                             infer_cmd, capture_output=True, text=True,
                             encoding="utf-8", errors="replace", timeout=300
                         )
-                        if infer_result.returncode == 0 and os.path.exists(output_csv):
-                            result["output_files"].append(output_csv)
-                            self._log(f"推理完成: {output_csv}")
+                        if infer_result.returncode == 0 and os.path.exists(iter_csv):
+                            result["output_files"].append(iter_csv)
+                            self._log(f"推理完成: {iter_csv}")
+                            # 归档本轮模型并按指标决定是否提升为冠军
+                            champion_info = self._archive_and_promote(
+                                task_id, output_dir, iteration,
+                                result["metrics"], checkpoint_path, iter_csv
+                            )
+                            result["champion"] = champion_info
+                            result["is_new_best"] = champion_info.get("is_new_best", False)
+                            if champion_info.get("submission_csv"):
+                                # 提交产物指向冠军 CSV（规范的 A{N}.csv）
+                                result["output_files"].insert(0, champion_info["submission_csv"])
                         else:
-                            self._log(f"推理失败: {infer_result.stderr[:200]}")
+                            self._log(f"推理失败: {(infer_result.stderr or '')[:200]}")
                     except Exception as infer_err:
                         self._log(f"推理执行出错: {infer_err}")
+            else:
+                # 训练失败或无指标：保留完整 stdout/stderr 到错误日志，便于定位问题，
+                # 否则失败原因仅有截断的 200 字符，难以排查。
+                rc = exp_result.get("returncode")
+                self._log(f"训练未产出有效指标 (returncode={rc})，跳过推理")
+                try:
+                    err_log = os.path.join(output_dir, "logs", f"experiment_error_iter{iteration}.log")
+                    os.makedirs(os.path.dirname(err_log), exist_ok=True)
+                    with open(err_log, 'w', encoding='utf-8') as f:
+                        f.write(f"# 第{iteration}轮训练失败记录\n")
+                        f.write(f"returncode: {rc}\n\n")
+                        f.write("===== STDOUT =====\n")
+                        f.write(exp_result.get("stdout", "") or "")
+                        f.write("\n\n===== STDERR =====\n")
+                        f.write(exp_result.get("stderr", "") or "")
+                    self._log(f"训练失败详情已保存: {err_log}")
+                except Exception as log_err:
+                    self._log(f"保存训练失败日志出错: {log_err}")
 
         except Exception as e:
             self._log(f"实验执行失败: {e}")
@@ -1764,9 +1807,7 @@ class ExperimentPhase(BasePhase):
 
         从任务目录中读取config_update.json。
         """
-        task_id = getattr(self.task_config, 'task_id', 0)
-        output_dir = getattr(self.task_config, 'output_dir', './output')
-        config_path = os.path.join(output_dir, f"task{task_id}", "config_update.json")
+        config_path = os.path.join(self._task_dir(), "config_update.json")
 
         if os.path.exists(config_path):
             try:
@@ -2146,15 +2187,136 @@ class ExperimentPhase(BasePhase):
             return "mrr"
         return "acc"
 
+    # 主指标候选键（越大越好），与 summary.PRIMARY_METRIC_KEYS 保持一致，
+    # 确保「冠军提升」与编排器/报告的最优判定使用同一口径。
+    _PRIMARY_METRIC_KEYS = ["val_acc", "val_ndcg", "val_mrr", "val_hit", "acc", "ndcg", "mrr"]
+
+    def _primary_metric(self, metrics: Dict[str, Any]) -> Optional[Tuple[str, float]]:
+        """从指标字典中按优先级挑选主指标，返回 (键名, 浮点值) 或 None。"""
+        if not metrics:
+            return None
+        for key in self._PRIMARY_METRIC_KEYS:
+            value = metrics.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return key, float(value)
+        return None
+
+    def _archive_and_promote(self, task_id: int, output_dir: str, iteration: int,
+                             metrics: Dict[str, Any], checkpoint_path: str,
+                             iter_csv: str) -> Dict[str, Any]:
+        """
+        归档本轮训练产物，并按主指标决定是否提升为「冠军」（全局最优）。
+
+        背景：train.py / infer.py 每轮都写同名的 best_model.pt 与预测文件，
+        若某轮更差仍会覆盖磁盘上的最优结果，导致最终提交的并非历史最佳。
+        本方法通过以下机制修复：
+          1. 逐轮归档模型到 checkpoints/model_iter{N}.pt（预测已在 predictions/ 下逐轮保存）
+          2. 维护 champion.json 记录历史最优指标，跨 --resume 持久化
+          3. 仅当本轮主指标严格超过历史冠军时，才提升：
+             - 复制本轮模型为 champion_model.pt
+             - 复制本轮预测为规范提交文件 A{N}.csv
+
+        Returns:
+            {
+                "is_new_best": bool,
+                "metric_name": str, "metric_value": float,
+                "best_iteration": int, "best_value": float,
+                "submission_csv": str,        # 规范提交文件路径（始终指向冠军）
+                "model_path": str,            # 冠军模型路径
+            }
+        """
+        info: Dict[str, Any] = {"is_new_best": False}
+
+        # 逐轮归档模型，便于复现与回溯
+        ckpt_dir = os.path.join(output_dir, "checkpoints")
+        os.makedirs(ckpt_dir, exist_ok=True)
+        try:
+            shutil.copy2(checkpoint_path, os.path.join(ckpt_dir, f"model_iter{iteration}.pt"))
+        except Exception as e:
+            self._log(f"归档本轮模型失败（不影响主流程）: {e}")
+
+        primary = self._primary_metric(metrics)
+        submission_csv = os.path.join(output_dir, f"A{task_id}.csv")
+        champion_model = os.path.join(output_dir, "champion_model.pt")
+        champion_json = os.path.join(output_dir, "champion.json")
+
+        # 无可比指标时，仅在尚无提交文件时兜底生成一份，避免最终提交为空
+        if primary is None:
+            if not os.path.exists(submission_csv):
+                try:
+                    shutil.copy2(iter_csv, submission_csv)
+                except Exception:
+                    pass
+            info["submission_csv"] = submission_csv
+            return info
+
+        metric_name, metric_value = primary
+        info["metric_name"] = metric_name
+        info["metric_value"] = metric_value
+
+        # 读取历史冠军（跨进程/断点续跑持久化）
+        prev = {}
+        if os.path.exists(champion_json):
+            try:
+                with open(champion_json, 'r', encoding='utf-8') as f:
+                    prev = json.load(f)
+            except Exception:
+                prev = {}
+        prev_best = prev.get("best_value")
+
+        is_new_best = (prev_best is None) or (metric_value > float(prev_best))
+
+        if is_new_best:
+            try:
+                shutil.copy2(iter_csv, submission_csv)
+                shutil.copy2(checkpoint_path, champion_model)
+            except Exception as e:
+                self._log(f"提升冠军产物时复制失败: {e}")
+            champion_record = {
+                "best_iteration": iteration,
+                "best_value": metric_value,
+                "metric_name": metric_name,
+                "metrics": metrics,
+                "submission_csv": submission_csv,
+                "model_path": champion_model,
+                "timestamp": datetime.now().isoformat(),
+            }
+            try:
+                with open(champion_json, 'w', encoding='utf-8') as f:
+                    json.dump(champion_record, f, ensure_ascii=False, indent=2)
+            except Exception as e:
+                self._log(f"写入 champion.json 失败: {e}")
+            self._log(f"🏆 新的全局最优: {metric_name}={metric_value:.4f} (第{iteration}轮)，已更新 A{task_id}.csv 与 champion_model.pt")
+            info.update({
+                "is_new_best": True,
+                "best_iteration": iteration,
+                "best_value": metric_value,
+                "submission_csv": submission_csv,
+                "model_path": champion_model,
+            })
+        else:
+            self._log(f"本轮 {metric_name}={metric_value:.4f} 未超过历史最优 {float(prev_best):.4f} (第{prev.get('best_iteration')}轮)，保留原冠军产物")
+            info.update({
+                "is_new_best": False,
+                "best_iteration": prev.get("best_iteration"),
+                "best_value": float(prev_best),
+                "submission_csv": submission_csv,
+                "model_path": champion_model,
+            })
+        return info
+
     def _save_experiment_report(self, iteration: int, result: Dict[str, Any]):
-        """保存实验报告"""
-        task_id = getattr(self.task_config, 'task_id', 0)
+        """保存实验报告（含本轮配置、产物路径与冠军状态，便于回溯整条链路）"""
         report = {
             "iteration": iteration,
-            "metrics": result["metrics"],
-            "decision": result["decision"],
-            "reason": result["reason"],
-            "duration": result["duration"],
-            "timestamp": result["timestamp"]
+            "metrics": result.get("metrics", {}),
+            "decision": result.get("decision"),
+            "reason": result.get("reason"),
+            "duration": result.get("duration"),
+            "config": result.get("config", {}),
+            "output_files": result.get("output_files", []),
+            "is_new_best": result.get("is_new_best", False),
+            "champion": result.get("champion", {}),
+            "timestamp": result.get("timestamp"),
         }
         self._save_phase_output(report, f"experiment_{iteration}_report.json")
