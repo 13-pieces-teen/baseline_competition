@@ -126,6 +126,9 @@ class ResearchOrchestrator:
         self.output_dir = getattr(research_config, 'output_dir', './output') if research_config else './output'
         os.makedirs(self.output_dir, exist_ok=True)
 
+        # 本次运行的 summary 子目录（在 run() 中按时间戳创建）
+        self._run_summary_dir: Optional[str] = None
+
         print(f"[Orchestrator] 初始化完成")
         print(f"  输出目录: {self.output_dir}")
         print(f"  预算: {getattr(research_config, 'budget', 10) if research_config else 10}")
@@ -153,6 +156,12 @@ class ResearchOrchestrator:
         print("=" * 60)
 
         total_start = time.time()
+
+        # 为本次运行创建独立的 summary 子目录
+        run_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self._run_summary_dir = os.path.join(self.output_dir, "output_summary", f"run_{run_ts}")
+        os.makedirs(self._run_summary_dir, exist_ok=True)
+        print(f"[Orchestrator] 本次运行摘要目录: {self._run_summary_dir}")
 
         # 获取任务列表
         tasks = self._get_tasks()
@@ -200,6 +209,10 @@ class ResearchOrchestrator:
         print(f"总耗时: {total_time:.1f}s")
         print(f"提交目录: {submission_dir}")
         print("=" * 60)
+
+        # 保存全局运行汇总和 Markdown 报告
+        self._save_global_summary(task_results, round(total_time, 2))
+        self._save_run_report_md(task_results, round(total_time, 2))
 
         return final_result
 
@@ -431,6 +444,9 @@ class ResearchOrchestrator:
         print(f"  总迭代: {self._iteration_counters.get(task_id, 0)}")
         print(f"  耗时: {task_duration:.1f}s")
         print(f"  状态: {result['status']}")
+
+        # 保存本次任务的运行摘要
+        self._save_task_summary(task_id, result)
 
         return result
 
@@ -781,6 +797,239 @@ class ResearchOrchestrator:
 
         print(f"  轨迹已保存: {trajectory_path}")
 
+    def _save_task_summary(self, task_id: int, result: Dict[str, Any]):
+        """
+        将单个任务的运行摘要写入本次运行的 summary 子目录。
+
+        目录由 run() 在启动时按时间戳创建（self._run_summary_dir）。
+        文件名：summary_task{task_id}.json（时间戳已在目录名中体现）。
+        """
+        # run() 未调用时（如直接调用 run_task）降级到临时目录
+        summary_dir = self._run_summary_dir or os.path.join(
+            self.output_dir, "output_summary",
+            f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        )
+        os.makedirs(summary_dir, exist_ok=True)
+
+        # 从 literature_summary.json 读取文献摘要
+        lit_summary_path = os.path.join(
+            self.output_dir, f"task{task_id}", f"task{task_id}", "literature_summary.json"
+        )
+        literature_data = {}
+        if os.path.exists(lit_summary_path):
+            try:
+                with open(lit_summary_path, 'r', encoding='utf-8') as f:
+                    literature_data = json.load(f)
+            except Exception:
+                pass
+        else:
+            raw_lit = result.get("literature") or {}
+            literature_data = {
+                "summary": raw_lit.get("summary", ""),
+                "key_challenges": raw_lit.get("key_challenges", []),
+                "suggested_approaches": raw_lit.get("suggested_approaches", []),
+            }
+
+        # 整理各轮迭代摘要
+        iterations_summary = []
+        for iter_record in result.get("iterations", []):
+            diag = iter_record.get("diagnosis") or {}
+            design = iter_record.get("design") or {}
+            exp = iter_record.get("experiment") or {}
+            iterations_summary.append({
+                "iteration": iter_record.get("iteration"),
+                "diagnosis_bottlenecks": diag.get("bottlenecks", []),
+                "design_hypothesis": (diag.get("hypotheses") or [{}])[0].get("description", ""),
+                "files_modified": design.get("files_modified", []),
+                "validation_passed": design.get("validation_passed"),
+                "smoke_test_passed": design.get("smoke_test_passed"),
+                "experiment_metrics": exp.get("metrics", {}),
+                "decision": exp.get("decision", ""),
+                "reason": exp.get("reason", ""),
+                "duration": exp.get("duration", 0),
+            })
+
+        summary = {
+            "task_id": task_id,
+            "run_timestamp": datetime.now().isoformat(),
+            "status": result.get("status"),
+            "duration": result.get("duration"),
+            "num_iterations": len(result.get("iterations", [])),
+            "best_metrics": result.get("best_metrics", {}),
+            "submission_file": result.get("submission_file", ""),
+            "literature": {
+                "summary": literature_data.get("summary", ""),
+                "key_challenges": literature_data.get("key_challenges", []),
+                "suggested_approaches": literature_data.get("suggested_approaches", []),
+                "data_insights": literature_data.get("data_insights", ""),
+            },
+            "iterations_summary": iterations_summary,
+        }
+
+        save_path = os.path.join(summary_dir, f"summary_task{task_id}.json")
+        try:
+            with open(save_path, 'w', encoding='utf-8') as f:
+                json.dump(summary, f, ensure_ascii=False, indent=2)
+            print(f"[Summary] 任务{task_id}摘要已保存: {save_path}")
+        except Exception as e:
+            print(f"[Summary] 保存失败: {e}")
+
+    def _save_global_summary(self, task_results: Dict[int, Any], total_time: float):
+        """
+        将全局运行汇总写入本次运行的 summary 子目录。
+
+        文件名：summary_all.json
+        """
+        summary_dir = self._run_summary_dir
+        if not summary_dir:
+            return
+
+        tasks_overview = {}
+        for task_id, result in task_results.items():
+            tasks_overview[f"task{task_id}"] = {
+                "status": result.get("status"),
+                "num_iterations": len(result.get("iterations", [])),
+                "best_metrics": result.get("best_metrics", {}),
+                "duration": result.get("duration", 0),
+                "submission_file": result.get("submission_file", ""),
+            }
+
+        global_summary = {
+            "run_timestamp": datetime.now().isoformat(),
+            "total_time": total_time,
+            "num_tasks": len(task_results),
+            "tasks": tasks_overview,
+        }
+
+        save_path = os.path.join(summary_dir, "summary_all.json")
+        try:
+            with open(save_path, 'w', encoding='utf-8') as f:
+                json.dump(global_summary, f, ensure_ascii=False, indent=2)
+            print(f"[Summary] 全局汇总已保存: {save_path}")
+        except Exception as e:
+            print(f"[Summary] 全局汇总保存失败: {e}")
+
+    def _save_run_report_md(self, task_results: Dict[int, Any], total_time: float):
+        """
+        将本次运行的完整报告写入 Markdown 文件（report.md）。
+
+        报告包含每个任务的：基本信息、最佳指标、文献综述摘要、逐轮迭代历史。
+        文件保存在 self._run_summary_dir 内，与 summary_*.json 同目录。
+        """
+        summary_dir = self._run_summary_dir
+        if not summary_dir:
+            return
+
+        run_name = os.path.basename(summary_dir)
+        lines: List[str] = []
+
+        lines.append(f"# 运行报告 — {run_name}\n")
+        lines.append(f"**运行时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ")
+        lines.append(f"**总耗时**: {total_time:.1f}s  ")
+        lines.append(f"**任务数量**: {len(task_results)}\n")
+        lines.append("---\n")
+
+        task_type_map = {1: "图节点分类", 2: "序列推荐"}
+
+        for task_id, result in sorted(task_results.items()):
+            task_label = task_type_map.get(task_id, f"任务{task_id}")
+            lines.append(f"## 任务 {task_id} — {task_label}\n")
+
+            # 基本信息
+            lines.append("### 基本信息\n")
+            lines.append("| 项目 | 值 |")
+            lines.append("|------|----|")
+            lines.append(f"| 状态 | {result.get('status', '-')} |")
+            lines.append(f"| 迭代轮数 | {len(result.get('iterations', []))} |")
+            lines.append(f"| 耗时 | {result.get('duration', 0):.1f}s |")
+            lines.append(f"| 提交文件 | `{result.get('submission_file', '-')}` |")
+            lines.append("")
+
+            # 最佳指标
+            best_metrics = result.get("best_metrics") or {}
+            if best_metrics:
+                lines.append("### 最佳指标\n")
+                lines.append("| 指标 | 值 |")
+                lines.append("|------|----|")
+                for k, v in best_metrics.items():
+                    if isinstance(v, list):
+                        continue
+                    if isinstance(v, float):
+                        lines.append(f"| {k} | {v:.4f} |")
+                    else:
+                        lines.append(f"| {k} | {v} |")
+                lines.append("")
+
+            # 文献综述
+            literature = result.get("literature") or {}
+            lit_summary = literature.get("summary", "")
+            # 若 result 中没有，回落到磁盘上的 literature_summary.json
+            if not lit_summary:
+                lit_path = os.path.join(
+                    self.output_dir, f"task{task_id}", f"task{task_id}", "literature_summary.json"
+                )
+                if os.path.exists(lit_path):
+                    try:
+                        with open(lit_path, 'r', encoding='utf-8') as f:
+                            lit_summary = json.load(f).get("summary", "")
+                    except Exception:
+                        pass
+
+            if lit_summary:
+                lines.append("### 文献综述\n")
+                lines.append(lit_summary)
+                lines.append("")
+
+            # 数据概况
+            data_insights = literature.get("data_insights", "")
+            if data_insights:
+                lines.append("### 数据概况\n")
+                lines.append("```")
+                lines.append(data_insights)
+                lines.append("```\n")
+
+            # 迭代历史
+            iterations = result.get("iterations") or []
+            if iterations:
+                lines.append("### 迭代历史\n")
+                lines.append("| 轮次 | 主要瓶颈 | 关键指标 | 决策 | 原因摘要 |")
+                lines.append("|------|---------|---------|------|---------|")
+                for iter_record in iterations:
+                    iter_num = iter_record.get("iteration", "-")
+                    diag = iter_record.get("diagnosis") or {}
+                    exp = iter_record.get("experiment") or {}
+
+                    bottlenecks = diag.get("bottlenecks", [])
+                    bottleneck_str = "、".join(str(b) for b in bottlenecks[:2]) or "-"
+
+                    metrics = exp.get("metrics") or {}
+                    if "val_acc" in metrics and isinstance(metrics["val_acc"], float):
+                        metric_str = f"val\\_acc={metrics['val_acc']:.4f}"
+                    elif "val_ndcg" in metrics and isinstance(metrics["val_ndcg"], float):
+                        metric_str = f"val\\_ndcg={metrics['val_ndcg']:.4f}"
+                    else:
+                        metric_str = "-"
+
+                    decision = exp.get("decision", "-")
+                    reason_full = exp.get("reason", "") or ""
+                    reason_short = reason_full[:60].replace("|", "｜") + ("…" if len(reason_full) > 60 else "")
+
+                    lines.append(
+                        f"| {iter_num} | {bottleneck_str} | {metric_str} | {decision} | {reason_short} |"
+                    )
+                lines.append("")
+
+            lines.append("---\n")
+
+        content = "\n".join(lines)
+        save_path = os.path.join(summary_dir, "report.md")
+        try:
+            with open(save_path, 'w', encoding='utf-8') as f:
+                f.write(content)
+            print(f"[Summary] 运行报告已保存: {save_path}")
+        except Exception as e:
+            print(f"[Summary] 报告保存失败: {e}")
+
     # ------------------------------------------------------------------
     # 辅助方法
     # ------------------------------------------------------------------
@@ -911,9 +1160,12 @@ class ResearchOrchestrator:
 
     def _update_best_result(self, task_id: int, exp_result: Dict[str, Any]):
         """
-        更新任务的最佳结果
+        更新任务的最佳结果。
 
-        比较当前结果与历史最佳，如果更好则更新。
+        每当发现全局新最优时，立即将当前的 best_model.pt 和 A{N}.csv
+        备份到不会被后续轮次覆盖的路径（best_ever_model.pt /
+        A{N}_best.csv），并让 _best_results 指向这些快照。
+        这样无论后续迭代把 best_model.pt 改得多差，最优推理结果都能保全。
         """
         current_metrics = exp_result.get("metrics", {})
         metric_key = self._get_task_metric_key(task_id, current_metrics)
@@ -925,12 +1177,38 @@ class ResearchOrchestrator:
 
         if current_value > best_value:
             iteration = self._iteration_counters.get(task_id, 0)
+
+            # —— 快照最优模型权重 ——
+            task_output_dir = os.path.join(self.output_dir, f"task{task_id}")
+            src_model = os.path.join(task_output_dir, "best_model.pt")
+            dst_model = os.path.join(task_output_dir, "best_ever_model.pt")
+            if os.path.exists(src_model):
+                try:
+                    shutil.copy2(src_model, dst_model)
+                except OSError:
+                    pass  # 复制失败不影响主流程
+
+            # —— 快照最优推理 CSV ——
+            snapped_output_files = []
+            for fpath in exp_result.get("output_files", []):
+                if fpath.endswith(".csv") and os.path.exists(fpath):
+                    snap = fpath.replace(".csv", "_best.csv")
+                    try:
+                        shutil.copy2(fpath, snap)
+                        snapped_output_files.append(snap)
+                    except OSError:
+                        snapped_output_files.append(fpath)
+                else:
+                    snapped_output_files.append(fpath)
+
             self._best_results[task_id] = {
                 "iteration": iteration,
                 "metrics": current_metrics.copy(),
-                "output_files": exp_result.get("output_files", [])
+                "output_files": snapped_output_files if snapped_output_files
+                                else exp_result.get("output_files", [])
             }
-            print(f"  >>> 任务{task_id}新的最佳结果: {metric_key}={current_value:.4f}")
+            print(f"  >>> 任务{task_id}新的最佳结果: {metric_key}={current_value:.4f}"
+                  f"  (已快照 → best_ever_model.pt / *_best.csv)")
 
     def _log_stop_reason(self, reason: str):
         """打印停止原因"""
