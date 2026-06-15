@@ -1,0 +1,51 @@
+# 环境变量与密钥（含 LLM API key，严禁提交）
+.env
+*.env
+**/.env
+!.env.example
+
+# Python 虚拟环境
+.venv/
+venv/
+env/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+
+# 模型权重（大文件）
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+
+# 运行产物与日志
+framework/output/
+framework/output_smoke/
+output/
+output_smoke/
+framework/run_full*.log
+framework/agent_run.log
+*.log
+
+# IDE / 系统文件
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Claude Code 会话数据
+.claude/
+
+# 临时文件
+*.tmp
+*.temp
+tmp/
