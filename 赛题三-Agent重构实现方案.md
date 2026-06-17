@@ -435,7 +435,13 @@ priors_path: str = "./output/priors.json"
 
 **Explore 首轮（手动，本地多seed验证）结果：**
 - **Task1：采纳集成** `ENS = 0.7·C&S + 0.3·纯LP`（baselines_cls.py `--post ens` 默认）。多seed配对：**0.7571 vs C&S 0.7518，5/5 seed 全胜**（稳健 +0.005）。已重生成 A1.csv。其余无效：APPNP（特征弱→退化多数类）、随机游走归一化、纯LP 单用、α≥0.9 平滑过度。
-- **Task2：无廉价空间，地板已是上限。** 分群粒度 u_cat_01 最优（其余单列/任意配对更差）；转移/共现路由掉分（0.4206）；recency-only 掉分；min_group_size 几乎无差（20→0.4255，+0.0004 可忽略）。维持现状。
+- **Task2 首轮：分群/重复排序微调无空间。** u_cat_01 最优；转移/共现路由、recency-only、min_group_size 均无益。
+
+**Explore 第二轮（冲 0.5）：**
+- **采纳分数融合**（baselines_rec.py `--scorer fusion` 默认）：`score=100·count+分群热门频次` 替代硬"重复优先"，修掉"历史 item 埋没热门(非重复用户)"问题。无泄漏多seed配对 **+0.0054、5/5 → 0.4308**。
+- **关键分解**：测试式短历史下 target∈历史仅 **22.3%**（floor 已达 0.892 近 oracle）；**77.7% 非重复用户 NDCG 仅 0.27 是瓶颈**。
+- **冲 0.5 失败尝试**：item-CF 共现路由 0.407↓、转移路由 0.421↓、GRU4Rec(全softmax+bias+无历史屏蔽, held-out) 纯模型 0.32、加 repeat 仅追平 ~0.42 → **经典个性化压不过热门**。
+- **到 0.5 的方向**：学习型 conditional popularity（user特征+历史类别 → 预测非重复用户的 target），理论上界(完美路由)≈0.46，待验证。详见记忆 task2-rec-empirical-finding。
 - [ ] **M1-1** orchestrator 双模式：explore（默认无时间锁，收敛停止）改造 `_should_stop`/`_check_time_limit`（修 H1/H2）
 - [ ] **M1-2** memory 持久化追加（跨会话/跨榜）；reproduce 模式墙钟兜底 + train.py `--time_budget`（修 H3）
 - [ ] **M2-1** `agent/hpo.py` + Optuna 接管阶段2，trial 写回 memory

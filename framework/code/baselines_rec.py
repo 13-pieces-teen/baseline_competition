@@ -173,10 +173,49 @@ def recommend(dedup_items, counts, topk, global_ranked, group_ranked=None, unive
     return rec
 
 
+def recommend_fusion(counts, group_freq, global_ranked, pop_rank, poptop, topk=10,
+                     rep_w=100, universe_set=None, exclude_target=None):
+    """分数融合推荐（explore 验证：诚实留一 +0.0054、5/5 seed 稳定优于硬重复优先）。
+
+    动机：原"重复优先"对 78% 非重复用户（target 不在历史）有害——其历史 item 占据头部、
+    把热门埋到后面。改为按 score=rep_w·count + 分群热门频次 统一排序，使轻点击的历史 item
+    不再压制热门，重点击的历史 item 仍因 count 高而靠前。
+
+    counts: 用户历史 {item: 次数}；group_freq: 用户所在群的 target 频次 Counter（或 None）；
+    pop_rank: item→全局热门名次（用于同分时按热门兜底）；poptop: 候选热门池。
+    exclude_target: 仅验证时用，剔除用户自身 target 对群频次的泄漏贡献。
+    """
+    def gf(i):
+        v = group_freq.get(i, 0) if group_freq else 0
+        if exclude_target is not None and i == exclude_target:
+            v -= 1
+        return v
+
+    def score(i):
+        return rep_w * counts.get(i, 0) + gf(i)
+
+    cand = set(poptop) | set(counts.keys())
+    cand = [i for i in cand if (universe_set is None or i in universe_set)]
+    rec = sorted(cand, key=lambda i: (-score(i), pop_rank.get(i, 10 ** 9)))[:topk]
+    if len(rec) < topk:
+        seen = set(rec)
+        for i in global_ranked:
+            if i not in seen:
+                rec.append(i)
+                seen.add(i)
+            if len(rec) >= topk:
+                break
+    return rec[:topk]
+
+
 # ===== predict：生成提交 A2.csv =====
 
-def predict(data_path, output_path, topk=10, use_group_pop=True, group_cols=None, min_group_size=50):
-    """读 test.csv 逐用户生成 Top-k，写出合法 A2.csv（严格对齐 test.csv 行序）。"""
+def predict(data_path, output_path, topk=10, use_group_pop=True, group_cols=None, min_group_size=50,
+            scorer='fusion', rep_w=100, poptop_n=200):
+    """读 test.csv 逐用户生成 Top-k，写出合法 A2.csv（严格对齐 test.csv 行序）。
+
+    scorer: 'fusion'（默认，分数融合 rep_w·count+群热门）/ 'route'（旧版重复优先兜底）。
+    """
     group_cols = group_cols or ['u_cat_01']
     universe, _ = load_item_universe(data_path)
     universe_set = set(universe)
@@ -185,6 +224,8 @@ def predict(data_path, output_path, topk=10, use_group_pop=True, group_cols=None
     test_df = pd.read_csv(os.path.join(data_path, 'test.csv'))
 
     global_ranked, global_counter = build_global_pop(train_df, universe, universe_set)
+    pop_rank = {iid: r for r, iid in enumerate(global_ranked)}
+    poptop = global_ranked[:poptop_n]
     logging.info(f"全局热门 Top10: {global_ranked[:10]}（{len(global_counter)} 个 item 当过 target）")
 
     group_counter = uid2key = None
@@ -192,25 +233,25 @@ def predict(data_path, output_path, topk=10, use_group_pop=True, group_cols=None
     if use_group_pop:
         user_df = pd.read_csv(os.path.join(data_path, 'user.csv'))
         group_counter, uid2key = build_group_pop(train_df, user_df, group_cols, universe_set, min_group_size)
-        logging.info(f"分群热门已构建：{len(group_counter)} 个群（group_cols={group_cols}, min_size={min_group_size}）")
+        logging.info(f"分群热门已构建：{len(group_counter)} 个群（group_cols={group_cols}, min_size={min_group_size}）；scorer={scorer}, rep_w={rep_w}")
 
     uid_col = 'uid' if 'uid' in test_df.columns else test_df.columns[0]
     rows = []
     for r in test_df.itertuples(index=False):
         rd = r._asdict()
         uid = str(rd[uid_col])
-        dedup = parse_seq(rd.get('item_seq_dedup'))
         counts = parse_counts(rd.get('item_seq_counts'))
+        group_freq = group_counter.get(uid2key.get(uid)) if use_group_pop else None
 
-        gr = None
-        if use_group_pop:
-            # 测试用户不在 train 中，无泄漏，可缓存每群排序
-            key = uid2key.get(uid)
+        if scorer == 'fusion':
+            recs = recommend_fusion(counts, group_freq, global_ranked, pop_rank, poptop,
+                                    topk, rep_w, universe_set)
+        else:
+            dedup = parse_seq(rd.get('item_seq_dedup'))
+            key = uid2key.get(uid) if use_group_pop else None
             if key not in group_rank_cache:
-                group_rank_cache[key] = _group_ranked(group_counter, key)
-            gr = group_rank_cache[key]
-
-        recs = recommend(dedup, counts, topk, global_ranked, gr, universe_set)
+                group_rank_cache[key] = _group_ranked(group_counter, key) if use_group_pop else None
+            recs = recommend(dedup, counts, topk, global_ranked, group_rank_cache[key], universe_set)
         # 极端兜底：仍不足 topk 时用全局热门补满
         if len(recs) < topk:
             for i in global_ranked:
@@ -245,11 +286,12 @@ def _validate_submission(out_df, test_df, universe_set, topk, uid_col):
 # ===== validate：留一法本地估 NDCG@10 =====
 
 def validate(data_path, topk=10, seed=42, use_group_pop=True, group_cols=None, val_n=None,
-             min_group_size=50):
+             min_group_size=50, scorer='fusion', rep_w=100, poptop_n=200):
     """留一法：按测试集 raw 长度分布截断每个训练用户历史，估计 NDCG@10。
 
     单目标 NDCG@10 = 1/log2(rank+1)（命中在第 rank 位）否则 0。
-    **无泄漏**：分群热门排序时剔除被评估用户自身的 target（否则细分群会被严重高估）。
+    **无泄漏**：分群热门/融合分数都剔除被评估用户自身的 target（否则会被高估）。
+    scorer: 'fusion'（默认）/ 'route'（旧版重复优先）。
     """
     group_cols = group_cols or ['u_cat_01']
     universe, _ = load_item_universe(data_path)
@@ -262,6 +304,8 @@ def validate(data_path, topk=10, seed=42, use_group_pop=True, group_cols=None, v
     test_raw_lens = [len(parse_seq(s)) for s in test_df['item_seq_raw']]
 
     global_ranked, _ = build_global_pop(train_df, universe, universe_set)
+    pop_rank = {iid: r for r, iid in enumerate(global_ranked)}
+    poptop = global_ranked[:poptop_n]
 
     group_counter = uid2key = None
     if use_group_pop:
@@ -290,12 +334,14 @@ def validate(data_path, topk=10, seed=42, use_group_pop=True, group_cols=None, v
             dedup = consecutive_dedup(window)
             counts = dict(Counter(window))
 
-        gr = None
-        if use_group_pop:
-            # 剔除自身 target，得到无泄漏的群热门排序
-            gr = _group_ranked(group_counter, uid2key.get(str(rd['uid'])), exclude_target=target)
+        if scorer == 'fusion':
+            group_freq = group_counter.get(uid2key.get(str(rd['uid']))) if use_group_pop else None
+            recs = recommend_fusion(counts, group_freq, global_ranked, pop_rank, poptop,
+                                    topk, rep_w, universe_set, exclude_target=target)
+        else:
+            gr = _group_ranked(group_counter, uid2key.get(str(rd['uid'])), exclude_target=target) if use_group_pop else None
+            recs = recommend(dedup, counts, topk, global_ranked, gr, universe_set)
 
-        recs = recommend(dedup, counts, topk, global_ranked, gr, universe_set)
         ndcg = 0.0
         for rank, i in enumerate(recs[:topk], start=1):
             if i == target:
@@ -306,7 +352,7 @@ def validate(data_path, topk=10, seed=42, use_group_pop=True, group_cols=None, v
 
     mean_ndcg = float(np.mean(ndcgs)) if ndcgs else 0.0
     hit_rate = hits / len(ndcgs) if ndcgs else 0.0
-    logging.info(f"留一法估计（n={len(ndcgs)}, group_pop={use_group_pop}）: "
+    logging.info(f"留一法估计（n={len(ndcgs)}, scorer={scorer}, group_pop={use_group_pop}）: "
                  f"NDCG@{topk}={mean_ndcg:.4f}, Hit@{topk}={hit_rate:.4f}")
     return mean_ndcg
 
@@ -324,6 +370,9 @@ def parse_args():
     p.add_argument('--group_cols', type=str, nargs='+', default=['u_cat_01'],
                    help='分群依据列（默认 u_cat_01，粗粒度大群；细分群会过拟合）')
     p.add_argument('--min_group_size', type=int, default=50, help='群样本数下限，过小的群回退全局热门')
+    p.add_argument('--scorer', type=str, default='fusion', choices=['fusion', 'route'],
+                   help='fusion=分数融合(默认,最优) / route=旧版重复优先兜底')
+    p.add_argument('--rep_w', type=float, default=100, help='融合中重复消费计数的权重')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--val_n', type=int, default=None, help='验证子采样数量（None=全量 40000）')
     return p.parse_args()
@@ -335,10 +384,10 @@ def main():
     args = parse_args()
     if args.mode in ('validate', 'both'):
         validate(args.data_path, args.topk, args.seed, args.use_group_pop, args.group_cols,
-                 args.val_n, args.min_group_size)
+                 args.val_n, args.min_group_size, args.scorer, args.rep_w)
     if args.mode in ('predict', 'both'):
         predict(args.data_path, args.output_path, args.topk, args.use_group_pop,
-                args.group_cols, args.min_group_size)
+                args.group_cols, args.min_group_size, args.scorer, args.rep_w)
 
 
 if __name__ == '__main__':
