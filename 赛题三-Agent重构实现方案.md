@@ -442,6 +442,11 @@ priors_path: str = "./output/priors.json"
 - **关键分解**：测试式短历史下 target∈历史仅 **22.3%**（floor 已达 0.892 近 oracle）；**77.7% 非重复用户 NDCG 仅 0.27 是瓶颈**。
 - **冲 0.5 失败尝试**：item-CF 共现路由 0.407↓、转移路由 0.421↓、GRU4Rec(全softmax+bias+无历史屏蔽, held-out) 纯模型 0.32、加 repeat 仅追平 ~0.42 → **经典个性化压不过热门**。
 - **到 0.5 的方向**：学习型 conditional popularity（user特征+历史类别 → 预测非重复用户的 target），理论上界(完美路由)≈0.46，待验证。详见记忆 task2-rec-empirical-finding。
+
+**Explore 第三轮（突破，新增 `code/rec_cond_model.py`）：**
+- **学习型条件流行度模型**：`logits = Wii·log1p(历史计数) + Wu·user_onehot + bias(log流行度)`，CE 全 softmax，测试式截断增强，不屏蔽历史；推理 score=logits+1·历史计数。
+- **held-out 公平评测（trained 35k / eval 5k disjoint）NDCG@10 ≈ 0.474，3 个独立 split 稳健 +0.042~0.048**（floor 0.425 → ~0.47）。训练 18s、全流程 49s，**远在 2h 复现预算内**、模型 <20MB。
+- 这是关键突破：GRU4Rec(序列编码)失败但**监督 item-item 映射 + 用户特征 + 流行度先验**成功——它直接学"目标落在哪个热门 item"，在 77.7% 非重复用户上超过纯热门。预计 A 榜 Task2 0.43→~0.47。
 - [ ] **M1-1** orchestrator 双模式：explore（默认无时间锁，收敛停止）改造 `_should_stop`/`_check_time_limit`（修 H1/H2）
 - [ ] **M1-2** memory 持久化追加（跨会话/跨榜）；reproduce 模式墙钟兜底 + train.py `--time_budget`（修 H3）
 - [ ] **M2-1** `agent/hpo.py` + Optuna 接管阶段2，trial 写回 memory
