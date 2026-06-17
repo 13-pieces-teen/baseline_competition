@@ -431,7 +431,11 @@ priors_path: str = "./output/priors.json"
 
 - [x] **M0-1** `code/baselines_rec.py`：重复+热门，端到端出合法 `A2.csv`。**已完成**：诚实留一（含 35% 空序列、无泄漏）NDCG@10 = 0.4078（无分群）/ **0.4251**（u_cat_01 粗分群兜底，默认）。⚠️先前 0.471 是漏掉空序列+分群泄漏的乐观值；真实地板按 ~0.42 预期
 - [x] **M0-2** `code/baselines_cls.py`：对称化+自环+对称归一化 + 特征基模型 + C&S。**已完成**：分层验证 C&S Val Acc=**0.7624**（无训练邻居子集 0.508、低度 0.661）。⚠️实测**节点特征近乎无效**（任何特征模型≈多数类先验 0.375），Task1 是纯图结构问题，C&S/标签传播是唯一有效手段，`feat_prop` 默认 0
-- [x] **M0-3** `code/make_submission.py`：A1/A2 格式校验 + `prediction.zip` 打包，已生成（A1 2751 行 + A2 10000 用户，校验通过）。**待办：手动提交一次 A 榜锚定地板分**（组合估计 ≈0.59）
+- [x] **M0-3** `code/make_submission.py`：A1/A2 格式校验 + `prediction.zip` 打包。**A 榜已提交锚定：Task1=0.7521、Task2=0.4298，组合 0.591**，与本地验证高度吻合（验证协议可信）。
+
+**Explore 首轮（手动，本地多seed验证）结果：**
+- **Task1：采纳集成** `ENS = 0.7·C&S + 0.3·纯LP`（baselines_cls.py `--post ens` 默认）。多seed配对：**0.7571 vs C&S 0.7518，5/5 seed 全胜**（稳健 +0.005）。已重生成 A1.csv。其余无效：APPNP（特征弱→退化多数类）、随机游走归一化、纯LP 单用、α≥0.9 平滑过度。
+- **Task2：无廉价空间，地板已是上限。** 分群粒度 u_cat_01 最优（其余单列/任意配对更差）；转移/共现路由掉分（0.4206）；recency-only 掉分；min_group_size 几乎无差（20→0.4255，+0.0004 可忽略）。维持现状。
 - [ ] **M1-1** orchestrator 双模式：explore（默认无时间锁，收敛停止）改造 `_should_stop`/`_check_time_limit`（修 H1/H2）
 - [ ] **M1-2** memory 持久化追加（跨会话/跨榜）；reproduce 模式墙钟兜底 + train.py `--time_budget`（修 H3）
 - [ ] **M2-1** `agent/hpo.py` + Optuna 接管阶段2，trial 写回 memory

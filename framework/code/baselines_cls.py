@@ -114,6 +114,29 @@ def correct_and_smooth(P, onehot, train_idx, S, alpha1=0.9, alpha2=0.8,
     return Zs
 
 
+def label_propagation(onehot, train_idx, S, alpha=0.9, niter=50):
+    """纯标签传播：从训练节点 one-hot 出发、钳住已知标签传播，不用任何特征。"""
+    Y0 = onehot.copy()
+    Z = Y0.copy()
+    for _ in range(niter):
+        Z = (1.0 - alpha) * Y0 + alpha * (S @ Z)
+        Z[train_idx] = Y0[train_idx]   # 钳住已知标签
+    return Z
+
+
+def _norm_rows(Z):
+    """按行归一化（用于集成不同来源的概率/打分前对齐量纲）。"""
+    return Z / (Z.sum(1, keepdims=True) + 1e-12)
+
+
+def ensemble_cs_lp(P, onehot, train_idx, S, w_cs=0.7,
+                   alpha1=0.9, alpha2=0.8, niter=50, lp_alpha=0.9, lp_niter=50):
+    """C&S 与 纯 LP 的加权集成（explore 验证：5/5 seed 稳定优于单 C&S，约 +0.5%）。"""
+    Zcs = correct_and_smooth(P, onehot, train_idx, S, alpha1, alpha2, niter, do_correct=True)
+    Zlp = label_propagation(onehot, train_idx, S, lp_alpha, lp_niter)
+    return w_cs * _norm_rows(Zcs) + (1.0 - w_cs) * _norm_rows(Zlp)
+
+
 # ===== 基模型 =====
 
 def base_probs(X, labels, train_idx, num_classes, C_reg=1.0, seed=42):
@@ -173,6 +196,7 @@ def validate(data_path, val_ratio=0.2, seed=42, feat_prop=2, C_reg=1.0,
         'base(仅特征)': np.argmax(P, axis=1),
         'smooth-only': np.argmax(correct_and_smooth(P, onehot, tr, S, alpha1, alpha2, niter, do_correct=False), axis=1),
         'C&S(correct+smooth)': np.argmax(correct_and_smooth(P, onehot, tr, S, alpha1, alpha2, niter, do_correct=True), axis=1),
+        'ENS(0.7·C&S+0.3·LP)': np.argmax(ensemble_cs_lp(P, onehot, tr, S, 0.7, alpha1, alpha2, niter), axis=1),
     }
     logging.info(f"feat_prop={feat_prop}, C={C_reg}, 验证集 {len(va)}（无训练邻居 {len(va_iso)}, 低度 {len(va_low)}）")
     best_name, best_acc = None, -1.0
@@ -187,9 +211,12 @@ def validate(data_path, val_ratio=0.2, seed=42, feat_prop=2, C_reg=1.0,
 
 # ===== 预测 =====
 
-def predict(data_path, output_path, feat_prop=2, C_reg=1.0,
-            alpha1=0.9, alpha2=0.8, niter=50, do_correct=True, post='cs'):
-    """在全部 train_idx 上拟合，C&S 后处理，对 test_idx 输出 A1.csv。"""
+def predict(data_path, output_path, feat_prop=0, C_reg=1.0,
+            alpha1=0.9, alpha2=0.8, niter=50, post='ens', ens_w=0.7):
+    """在全部 train_idx 上拟合，后处理，对 test_idx 输出 A1.csv。
+
+    post: base=仅特征 / smooth=仅平滑 / cs=Correct&Smooth / ens=0.7·C&S+0.3·LP（默认，explore 最优）。
+    """
     import pandas as pd
     data = GraphDataset.load(data_path)
     labels = data['labels'].astype(np.int64)
@@ -204,6 +231,8 @@ def predict(data_path, output_path, feat_prop=2, C_reg=1.0,
 
     if post == 'base':
         Z = P
+    elif post == 'ens':
+        Z = ensemble_cs_lp(P, onehot, tr, S, ens_w, alpha1, alpha2, niter)
     else:
         Z = correct_and_smooth(P, onehot, tr, S, alpha1, alpha2, niter,
                                do_correct=(post == 'cs'))
@@ -233,8 +262,9 @@ def parse_args():
     p.add_argument('--alpha1', type=float, default=0.9, help='Correct 步传播系数')
     p.add_argument('--alpha2', type=float, default=0.8, help='Smooth 步传播系数')
     p.add_argument('--niter', type=int, default=50, help='传播迭代次数')
-    p.add_argument('--post', type=str, default='cs', choices=['base', 'smooth', 'cs'],
-                   help='后处理：base=无, smooth=仅平滑, cs=Correct&Smooth')
+    p.add_argument('--post', type=str, default='ens', choices=['base', 'smooth', 'cs', 'ens'],
+                   help='后处理：base=无, smooth=仅平滑, cs=Correct&Smooth, ens=0.7·C&S+0.3·LP(默认,最优)')
+    p.add_argument('--ens_w', type=float, default=0.7, help='集成中 C&S 的权重（LP 权重=1-该值）')
     p.add_argument('--val_ratio', type=float, default=0.2)
     p.add_argument('--seed', type=int, default=42)
     return p.parse_args()
@@ -249,7 +279,7 @@ def main():
                  args.alpha1, args.alpha2, args.niter)
     if args.mode in ('predict', 'both'):
         predict(args.data_path, args.output_path, args.feat_prop, args.C_reg,
-                args.alpha1, args.alpha2, args.niter, do_correct=True, post=args.post)
+                args.alpha1, args.alpha2, args.niter, post=args.post, ens_w=args.ens_w)
 
 
 if __name__ == '__main__':
